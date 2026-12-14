@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"strings"
 	"time"
 
@@ -19,15 +18,18 @@ import (
 	"github.com/sinspired/checkip/internal/data"
 )
 
-// GetGeoIPData 获取出口 IP 地址和地理位置信息, ipAPI -> MaxMind -> geoAPI 兜底
-func (c *Client) GetGeoIPData(resolveCtx context.Context) (info IPData, err error) {
-	// 检测是否已经收到停止信号（取消/超时）
-	stopped := false
-	if resolveCtx.Err() != nil {
-		stopped = true
-	}
+// GetGeoIPData 获取出口 IP 地址和地理位置信息, ipAPI -> MaxMind -> geoAPI 兜底。
+// 详细诊断由 GetGeoIPDataDetailed 提供。
+func (c *Client) GetGeoIPData(resolveCtx context.Context) (IPData, error) {
+	info, _, err := c.GetGeoIPDataDetailed(resolveCtx)
+	return info, err
+}
 
-	// 1) ipAPI 获取 IP
+// GetGeoIPDataDetailed 在保持原有选择策略的同时，返回实际使用的 API 与 GeoIP 阶段。
+func (c *Client) GetGeoIPDataDetailed(resolveCtx context.Context) (info IPData, diag GeoIPDiagnostics, err error) {
+	stopped := resolveCtx.Err() != nil
+
+	// 1) ipAPI 获取出口 IP；随机选择最多三个来源，避免无意义地遍历所有 API。
 	if len(c.ipAPIs) > 0 {
 		shuffledIPAPIs := shuffle(c.ipAPIs)
 
@@ -40,8 +42,7 @@ func (c *Client) GetGeoIPData(resolveCtx context.Context) (info IPData, err erro
 
 		// 当运行过程中收到停止信号时，从“检测到停止”的那一刻起，最多再尝试 3 次
 		ipAPIsAttemptsSinceStop := 0
-
-		for _, url := range shuffledIPAPIs {
+		for _, apiURL := range shuffledIPAPIs {
 			// 运行中动态检测停止信号
 			if !stopped {
 				select {
@@ -57,45 +58,46 @@ func (c *Client) GetGeoIPData(resolveCtx context.Context) (info IPData, err erro
 				break
 			}
 
-			temp, e := c.FetchExitIP(url)
-			if e == nil && (temp.IPv4 != "" || temp.IPv6 != "") {
-				slog.Debug(fmt.Sprintf("%s : IPv4=%s IPv6=%s", url, temp.IPv4, temp.IPv6))
+			diag.IPAPIAttempts = append(diag.IPAPIAttempts, APIHost(apiURL))
+			temp, fetchErr := c.FetchExitIP(apiURL)
+			if fetchErr == nil && (temp.IPv4 != "" || temp.IPv6 != "") {
 				info = temp
+				diag.IPAPISource = APIHost(apiURL)
+				diag.GeoLookupStage = "ipAPI -> MaxMind"
 				break
 			}
-			slog.Debug(fmt.Sprintf("从 ipAPI 获取出口 IP 失败: %s, err: %v", url, e))
-
 			if stopped {
 				ipAPIsAttemptsSinceStop++
 			}
 		}
 
-		// 2) MaxMind
+		// 2) MaxMind 根据 ipAPI 返回的公网 IP 查询国家。
 		if info.IPv4 != "" || info.IPv6 != "" {
 			if _, mmErr := c.LookupGeoIPDataWithMMDB(&info); mmErr == nil && info.CountryCode != "" {
-				ip := info.IPv4
-				if ip == "" {
-					ip = info.IPv6
-				}
-				slog.Debug(fmt.Sprintf("MaxMind 获取到 %s 的国家代码: %s", ip, info.CountryCode))
-				if info.CountryCode != "CN" || os.Getenv("SUBS-CHECK-CALL") == "" {
+				diag.MaxMindCountry = info.CountryCode
+				if !c.isCountryExcluded(info.CountryCode) {
 					c.CheckCDN(&info)
-					return info, nil
+					diag.CountrySource = "MaxMind"
+					diag.GeoLookupStage = "ipAPI hit -> MaxMind hit"
+					diag.IP = firstIP(info)
+					diag.IsCDN = info.IsCDN
+					return info, diag, nil
 				}
-			} else if mmErr != nil {
-				slog.Debug(fmt.Sprintf("MaxMind 查询失败: %v", mmErr))
+				// 调用方明确排除该国家时继续尝试 geoAPI，不使用进程级环境变量。
+				diag.GeoLookupStage = "ipAPI hit -> MaxMind country excluded"
 			} else {
-				slog.Debug("MaxMind 未能找到国家代码")
+				diag.GeoLookupStage = "ipAPI hit -> MaxMind miss"
 			}
 		} else {
-			slog.Debug("所有 ipAPI 均未能获取到有效的IP地址，准备使用 geoAPI 查询（有限额）")
+			diag.GeoLookupStage = "ipAPI miss"
 		}
+	} else {
+		diag.GeoLookupStage = "ipAPI skipped"
 	}
 
-	// 3) geoAPI 兜底
+	// 3) geoAPI 兜底。若 IP 已由 ipAPI 取得而 geoAPI 只返回国家码，保留原 IP。
 	if len(c.geoAPIs) > 0 {
 		shuffledGeoAPIs := shuffle(c.geoAPIs)
-
 		// 若已经停止，则只尝试前三个；否则全部尝试
 		if stopped && len(shuffledGeoAPIs) > 2 {
 			shuffledGeoAPIs = shuffledGeoAPIs[:2]
@@ -104,7 +106,7 @@ func (c *Client) GetGeoIPData(resolveCtx context.Context) (info IPData, err erro
 		}
 		geoAPIsAttemptsSinceStop := 0
 
-		for _, url := range shuffledGeoAPIs {
+		for _, apiURL := range shuffledGeoAPIs {
 			// 动态检测停止信号
 			if !stopped {
 				select {
@@ -120,33 +122,64 @@ func (c *Client) GetGeoIPData(resolveCtx context.Context) (info IPData, err erro
 				break
 			}
 
-			temp, geoErr := c.FetchGeoIPData(url)
+			diag.GeoAPIAttempts = append(diag.GeoAPIAttempts, APIHost(apiURL))
+			temp, geoErr := c.FetchGeoIPData(apiURL)
 			if geoErr == nil && temp.CountryCode != "" {
-				// 在 subs-check 环境中，不接受 CN 代码
-				if temp.CountryCode == "CN" && os.Getenv("SUBS-CHECK-CALL") != "" {
+				if c.isCountryExcluded(temp.CountryCode) {
 					if stopped {
 						geoAPIsAttemptsSinceStop++
 					}
 					continue
 				}
-				slog.Debug(fmt.Sprintf("%s : %s", url, temp.CountryCode))
-				c.CheckCDN(&temp)
-				return temp, nil
-			}
-			slog.Debug(fmt.Sprintf("从 geoAPI 获取地理位置信息失败: %s, err: %v", url, geoErr))
 
+				if temp.IPv4 == "" && temp.IPv6 == "" {
+					temp.IPv4, temp.IPv6 = info.IPv4, info.IPv6
+				}
+				info = temp
+				diag.GeoAPISource = APIHost(apiURL)
+				diag.GeoAPICountry = temp.CountryCode
+				diag.CountrySource = "geoAPI"
+				if diag.GeoLookupStage != "" {
+					diag.GeoLookupStage += " -> "
+				}
+				diag.GeoLookupStage += "geoAPI hit"
+				c.CheckCDN(&info)
+				diag.IP = firstIP(info)
+				diag.IsCDN = info.IsCDN
+				return info, diag, nil
+			}
 			if stopped {
 				geoAPIsAttemptsSinceStop++
 			}
 		}
+		if len(diag.GeoAPIAttempts) > 0 {
+			diag.GeoLookupStage += " -> geoAPI miss"
+		}
+	} else if diag.GeoLookupStage != "" {
+		diag.GeoLookupStage += " -> geoAPI skipped"
 	}
 
-	// 4) 全部失败
+	// 4) 所有位置来源失败，但保留已经拿到的 IP，供上层使用 ISP API 或媒体交叉信号补齐。
 	if info.IPv4 == "" && info.IPv6 == "" {
-		return IPData{}, errors.New("所有 ipAPI 及 geoAPI 均未能获取到有效的IP地址,疑似网络断开")
+		if diag.GeoLookupStage == "" {
+			diag.GeoLookupStage = "no IP API/GeoAPI source configured"
+		}
+		return IPData{}, diag, errors.New("所有 ipAPI 及 geoAPI 均未能获取到有效的 IP 地址，疑似网络断开")
 	}
 	c.CheckCDN(&info)
-	return info, errors.New("未能通过 MaxMind 或 geoAPI 获取到地理位置信息")
+	diag.IP = firstIP(info)
+	diag.IsCDN = info.IsCDN
+	if diag.GeoLookupStage == "" {
+		diag.GeoLookupStage = "IP 已获取，MaxMind/geoAPI 未取得位置"
+	}
+	return info, diag, errors.New("未能通过 MaxMind 或 geoAPI 获取到地理位置信息")
+}
+
+func firstIP(info IPData) string {
+	if info.IPv4 != "" {
+		return info.IPv4
+	}
+	return info.IPv6
 }
 
 // FetchExitIP 从指定的 URL 获取出口 IP 地址
@@ -230,8 +263,8 @@ func (c *Client) FetchExitIP(url string) (IPData, error) {
 		return info, nil
 	}
 
-	slog.Debug(fmt.Sprintf("%s 未获取到ip, 返回数据: %q", url, body))
-	return info, fmt.Errorf("%s 未获取到ip, 返回数据: %q", url, body)
+	slog.Debug("IP API 响应中未找到公网 IP", "host", APIHost(url))
+	return info, fmt.Errorf("%s 未获取到有效公网 IP", APIHost(url))
 }
 
 // LookupGeoIPDataWithMMDB 使用 MaxMind 数据库查找地理位置信息
@@ -358,7 +391,7 @@ func (c *Client) FetchGeoIPData(url string) (IPData, error) {
 	c.CheckCDN(&info)
 
 	if info.CountryCode == "CN" {
-		slog.Debug(fmt.Sprintf("%s 获取到 CN 代码，请检查返回数据:\n %s\n", url, string(bodyBytes)))
+		slog.Debug("GeoAPI 返回已配置排除的 CN 地区", "host", APIHost(url))
 	}
 	return info, nil
 }

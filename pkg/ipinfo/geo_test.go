@@ -34,8 +34,6 @@ var testGeoIPAPIs = []string{
 
 func TestGetGeoIPData(t *testing.T) {
 	// 设置测试环境变量
-	// os.Setenv("SUBS-CHECK-CALL", "true")
-	// defer os.Unsetenv("SUBS-CHECK-CALL")
 
 	client := &http.Client{
 		Timeout: 10 * time.Second,

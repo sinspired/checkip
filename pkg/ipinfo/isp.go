@@ -87,7 +87,10 @@ type classifyInput struct {
 // 误判率低；而 hosting vs isp 这种笼统分类本身就是用来"猜"住宅/机房的模糊信号，
 // 不应该抢在明确信号之前命中。
 func classify(source string, in classifyInput) *ISPInfo {
-	info := &ISPInfo{Source: source}
+	info := &ISPInfo{
+		Source: source,
+		IP:     strings.TrimSpace(in.IP),
+	}
 
 	if in.LocationCC != "" {
 		info.CountryCode = strings.ToUpper(strings.TrimSpace(in.LocationCC))
@@ -231,10 +234,17 @@ func (c *Client) buildProvidersCF(ip string) []ispProvider {
 	}
 }
 
-// 遍历渠道，返回第一个完整分类结果；
-// 如果只有国家代码则记录下来，供兜底使用。
+// 遍历渠道，返回第一个完整分类结果；如果只有国家代码则记录下来，供兜底使用。
 func (c *Client) tryProviders(ctx context.Context, providers []ispProvider, bestPartial **ISPInfo) *ISPInfo {
+	return c.tryProvidersDetailed(ctx, providers, bestPartial, nil)
+}
+
+// tryProvidersDetailed 在保留原选取策略的同时，记录实际请求过的 provider 名称。
+func (c *Client) tryProvidersDetailed(ctx context.Context, providers []ispProvider, bestPartial **ISPInfo, attempts *[]string) *ISPInfo {
 	for _, p := range providers {
+		if attempts != nil {
+			*attempts = append(*attempts, p.Name)
+		}
 		info, err := p.Fetch(ctx)
 		if err != nil || info == nil {
 			continue
@@ -285,18 +295,28 @@ func rotateProviders(primary []ispProvider) []ispProvider {
 //     对于只想要国家代码的调用方（比如 updateProxyName）来说，这依然是有效数据；
 //  3. 只有当所有渠道都请求失败、或者压根没有任何可用数据时，才返回 nil。
 func (c *Client) queryISPDetail(ip string) *ISPInfo {
+	info, _ := c.queryISPDetailDetailed(ip)
+	return info
+}
+
+func (c *Client) queryISPDetailDetailed(ip string) (*ISPInfo, []string) {
+	var attempts []string
 	if !c.ispCfg.ISPCheck {
-		return nil
+		return nil, attempts
 	}
 
-	slog.Debug("queryISPDetail", "ip", ip, "ispCheck", c.ispCfg.ISPCheck, "ispTimeout", c.ispCfg.ISPTimeout, "ispAPIKeyIPAPI", c.ispCfg.ISPCheckAPIKeyIPAPI, "ispAPIKeyProxyCheck", c.ispCfg.ISPCheckAPIKeyProxyCheck, "ispAPIKeyIPLocate", c.ispCfg.ISPCheckAPIKeyIPLocate, "ispAPIKeyIPData", c.ispCfg.ISPCheckAPIKeyIPData)
+	slog.Debug("queryISPDetail", "ip", ip, "ispCheck", c.ispCfg.ISPCheck, "ispTimeout", c.ispCfg.ISPTimeout,
+		"ipapi_enabled", c.ispCfg.ISPCheckAPIKeyIPAPI != "",
+		"proxycheck_enabled", c.ispCfg.ISPCheckAPIKeyProxyCheck != "",
+		"iplocate_enabled", c.ispCfg.ISPCheckAPIKeyIPLocate != "",
+		"ipdata_enabled", c.ispCfg.ISPCheckAPIKeyIPData != "")
 	all := c.buildProviders(ip)
 	cf := c.buildProvidersCF(ip)
 
 	mergeProvides := append(all, cf...)
 	primary, fallback := splitProviders(mergeProvides)
 	if len(primary)+len(fallback) == 0 {
-		return nil
+		return nil, attempts
 	}
 
 	if c.ispCfg.ISPTimeout <= 0 {
@@ -308,24 +328,25 @@ func (c *Client) queryISPDetail(ip string) *ISPInfo {
 
 	var bestPartial *ISPInfo
 
-	if ip != "" && len(cf) > 0 {
-		if info := c.tryProviders(ctx, cf, &bestPartial); info != nil {
-			return info
+	// iplocate.io 支持不传 IP 查询当前出口；当主 GeoIP 流程没有提取到 IP 时也应允许它兜底。
+	if len(cf) > 0 && (ip != "" || c.ispCfg.ISPCheckAPIKeyIPLocate != "") {
+		if info := c.tryProvidersDetailed(ctx, cf, &bestPartial, &attempts); info != nil {
+			return info, attempts
 		}
 	}
 
 	if len(primary) > 0 {
 		rotated := rotateProviders(primary)
-		if info := c.tryProviders(ctx, rotated, &bestPartial); info != nil {
-			return info
+		if info := c.tryProvidersDetailed(ctx, rotated, &bestPartial, &attempts); info != nil {
+			return info, attempts
 		}
 	}
 
-	if info := c.tryProviders(ctx, fallback, &bestPartial); info != nil {
-		return info
+	if info := c.tryProvidersDetailed(ctx, fallback, &bestPartial, &attempts); info != nil {
+		return info, attempts
 	}
 
-	return bestPartial
+	return bestPartial, attempts
 }
 
 // GetISPInfo 是外部调用入口（保持原有签名，兼容现有调用点）：
@@ -333,22 +354,39 @@ func (c *Client) queryISPDetail(ip string) *ISPInfo {
 // —— 即便某个渠道只查到了国家代码，这里也不会用它拼标签，避免出现
 // "[原生]"这种看不出具体类型、容易让人误解的标签。
 func (c *Client) GetISPInfo(ip string) string {
-	slog.Debug("GetISPInfo", "ip", ip, "ispCheck", c.ispCfg.ISPCheck, "ispTimeout", c.ispCfg.ISPTimeout, "ispAPIKeyIPAPI", c.ispCfg.ISPCheckAPIKeyIPAPI, "ispAPIKeyProxyCheck", c.ispCfg.ISPCheckAPIKeyProxyCheck, "ispAPIKeyIPLocate", c.ispCfg.ISPCheckAPIKeyIPLocate, "ispAPIKeyIPData", c.ispCfg.ISPCheckAPIKeyIPData)
+	tag, _ := c.GetISPInfoDetailed(ip)
+	return tag
+}
+
+// GetISPInfoDetailed 返回 ISP 标签和原始结果，供 GeoIP 诊断及国家码回退复用。
+func (c *Client) GetISPInfoDetailed(ip string) (string, *ISPInfo) {
+	tag, info, _ := c.GetISPInfoDetailedWithAttempts(ip)
+	return tag, info
+}
+
+// GetISPInfoDetailedWithAttempts 另外返回本次实际尝试的 ISP 数据源名称，不包含 API Key。
+func (c *Client) GetISPInfoDetailedWithAttempts(ip string) (string, *ISPInfo, []string) {
 	if !c.ispCfg.ISPCheck {
-		return ""
+		return "", nil, nil
 	}
-	info := c.queryISPDetail(ip)
+	info, attempts := c.queryISPDetailDetailed(ip)
 	if info == nil || info.Details == "" {
-		return ""
+		return "", info, attempts
 	}
-	return info.formatISPInfo()
+	return info.formatISPInfo(), info, attempts
 }
 
 // GetISPInfoCFfallback 只使用 cf 渠道，且 ip 为空时调用。
 // 返回格式化好的标签文本；如果没有完整分类则返回空字符串。
 func (c *Client) GetISPInfoCFfallback() (ispTag, countryCode string) {
+	ispTag, countryCode, _ = c.GetISPInfoCFfallbackDetailed()
+	return
+}
+
+// GetISPInfoCFfallbackDetailed 同时返回本次尝试的 ISP provider 名称，供冲突诊断记录。
+func (c *Client) GetISPInfoCFfallbackDetailed() (ispTag, countryCode string, attempts []string) {
 	if !c.ispCfg.ISPCheck {
-		return "", ""
+		return "", "", nil
 	}
 	if c.ispCfg.ISPTimeout <= 0 {
 		c.ispCfg.ISPTimeout = 5 * time.Second
@@ -358,19 +396,17 @@ func (c *Client) GetISPInfoCFfallback() (ispTag, countryCode string) {
 
 	cf := c.buildProvidersCF("") // 内部直接使用 c
 	var bestPartial *ISPInfo
-
-	info := c.tryProviders(ctx, cf, &bestPartial)
-
-	// 修复：如果 info 为 nil，直接返回，避免 info.CountryCode 触发 panic
+	info := c.tryProvidersDetailed(ctx, cf, &bestPartial, &attempts)
 	if info == nil {
-		return "", ""
+		info = bestPartial
 	}
-
+	if info == nil {
+		return "", "", attempts
+	}
 	if info.Details == "" {
-		return "", info.CountryCode
+		return "", info.CountryCode, attempts
 	}
-
-	return info.formatISPInfo(), info.CountryCode
+	return info.formatISPInfo(), info.CountryCode, attempts
 }
 
 // GetISPDetail 返回完整的 *IPInfo（含 CountryCode），供 updateProxyName 这类
@@ -380,7 +416,18 @@ func (c *Client) GetISPInfoCFfallback() (ispTag, countryCode string) {
 // 用 info.CountryCode（非空时）作为节点标签里国家代码的兜底来源——
 // 前提是该渠道配置了 apikey，数据准确度通常比免费 GeoIP 库更高。
 func (c *Client) GetISPDetail(ip string) *ISPInfo {
-	return c.queryISPDetail(ip)
+	info, _ := c.GetISPDetailDetailed(ip)
+	return info
+}
+
+// GetISPDetailDetailed 返回 ISP 国家/网络分类和实际尝试过的 provider 名称。
+func (c *Client) GetISPDetailDetailed(ip string) (*ISPInfo, []string) {
+	return c.queryISPDetailDetailed(ip)
+}
+
+// Format 返回格式化的 ISP 标签。
+func (info *ISPInfo) Format() string {
+	return info.formatISPInfo()
 }
 
 func (info *ISPInfo) formatISPInfo() string {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/oschwald/maxminddb-golang/v2"
@@ -45,6 +46,9 @@ type Client struct {
 	geoAPIs []string // 指定当前客户端获取出口 GeoIP 的API
 
 	ispCfg ISPConfig // 指定 ISP 检测配置
+
+	// excludedCountryCodes 用于调用方按场景排除地理源的国家码；不使用进程级环境变量，避免并发节点互相影响。
+	excludedCountryCodes map[string]struct{}
 
 	// internal
 	dbPath  string // 自定义数据库路径
@@ -95,6 +99,22 @@ func WithISPConfig(cfg ISPConfig) Option {
 	}
 }
 
+// WithExcludedCountryCodes 排除指定 GeoIP 国家码。该设置属于单个 Client，线程安全地隔离不同节点。
+func WithExcludedCountryCodes(codes ...string) Option {
+	return func(c *Client) error {
+		if c.excludedCountryCodes == nil {
+			c.excludedCountryCodes = make(map[string]struct{}, len(codes))
+		}
+		for _, code := range codes {
+			code = strings.ToUpper(strings.TrimSpace(code))
+			if len(code) == 2 {
+				c.excludedCountryCodes[code] = struct{}{}
+			}
+		}
+		return nil
+	}
+}
+
 // WithDBPath 指定 MaxMind 格式的数据库路径,默认为内置数据库
 func WithDBPath(path string) Option {
 	return func(c *Client) error {
@@ -136,6 +156,14 @@ func WithGeoAPIs(apis ...string) Option {
 	}
 }
 
+// hasConfiguredISPProvider 判断是否存在能够在没有 MaxMind 时提供位置的 ISP API Key。
+func hasConfiguredISPProvider(cfg ISPConfig) bool {
+	return cfg.ISPCheck && (strings.TrimSpace(cfg.ISPCheckAPIKeyIPAPI) != "" ||
+		strings.TrimSpace(cfg.ISPCheckAPIKeyProxyCheck) != "" ||
+		strings.TrimSpace(cfg.ISPCheckAPIKeyIPLocate) != "" ||
+		strings.TrimSpace(cfg.ISPCheckAPIKeyIPData) != "")
+}
+
 // New 创建新的 ipinfo 客户端
 func New(opts ...Option) (*Client, error) {
 	c := &Client{}
@@ -151,7 +179,15 @@ func New(opts ...Option) (*Client, error) {
 		c.httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 
-	// 初始化 mmdb
+	// API 列表兜底先于 MMDB 初始化：即使 MaxMind 数据库不可用，仍可判断是否有 GeoAPI/ISP 回退路径。
+	if len(c.ipAPIs) == 0 && len(c.geoAPIs) == 0 {
+		c.ipAPIs = slices.Clone(defaultIPAPIs)
+		c.geoAPIs = slices.Clone(defaultGeoAPIs)
+	}
+
+	// 初始化 MMDB。自带数据库加载失败时，如果存在 GeoAPI 或已配置的 ISP API Key，
+	// 允许客户端降级运行；GetGeoIPDataDetailed 会记录 MaxMind miss 并继续 GeoAPI，
+	// 调用方也可以在没有 Geo 结果时继续执行 ISP API Key 回退。
 	if c.mmdb == nil {
 		var db *maxminddb.Reader
 		var err error
@@ -162,22 +198,21 @@ func New(opts ...Option) (*Client, error) {
 			}
 		} else {
 			db, err = data.OpenMaxMindDB("")
-			if err != nil {
+			if err == nil {
+				c.mmdb = db
+				c.ownMMDB = db != nil
+			} else if len(c.geoAPIs) == 0 && !hasConfiguredISPProvider(c.ispCfg) {
 				return nil, fmt.Errorf("open default maxmind db: %w", err)
 			}
 		}
-		c.mmdb = db
-		c.ownMMDB = true
+		if c.mmdb == nil && db != nil {
+			c.mmdb = db
+			c.ownMMDB = true
+		}
 	}
 
-	// API 列表兜底
-	if len(c.ipAPIs) == 0 && len(c.geoAPIs) == 0 {
-		c.ipAPIs = slices.Clone(defaultIPAPIs)
-		c.geoAPIs = slices.Clone(defaultGeoAPIs)
-	}
-
-	if c.mmdb == nil {
-		return nil, fmt.Errorf("mmdb not initialized")
+	if c.mmdb == nil && len(c.geoAPIs) == 0 && !hasConfiguredISPProvider(c.ispCfg) {
+		return nil, fmt.Errorf("mmdb unavailable and no GeoAPI/ISP fallback configured")
 	}
 
 	return c, nil

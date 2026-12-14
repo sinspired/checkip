@@ -227,7 +227,7 @@ func (c *Client) fetchIPLocate(ctx context.Context, apiKey, ip string) (*ISPInfo
 // ============================================================
 
 type ipDataResponse struct {
-	IP 		string `json:"ip"`
+	IP          string `json:"ip"`
 	CountryCode string `json:"country_code"`
 	ASN         struct {
 		Type string `json:"type"`
